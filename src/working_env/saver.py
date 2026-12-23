@@ -1,4 +1,6 @@
 import os
+from inspect import signature
+
 import torch
 import torch.nn as nn
 import onnx
@@ -36,9 +38,11 @@ class ModelSaver:
         if dynamic_axes is None:
             dynamic_axes = {
                 input_names[0]: {0: "batch_size"},
-                output_names[0]: {0: "batch_size"}
+                **{name: {0: "batch_size"} for name in output_names},
             }
 
+        # dynamic_axes is the legacy exporter's API; recent PyTorch defaults to Dynamo.
+        options = {"dynamo": False} if "dynamo" in signature(torch.onnx.export).parameters else {}
         with torch.no_grad():
             torch.onnx.export(
                 self.model,
@@ -50,6 +54,7 @@ class ModelSaver:
                 input_names=input_names,
                 output_names=output_names,
                 dynamic_axes=dynamic_axes,
+                **options,
             )
         print(f"ONNX модель сохранена: {onnx_path}")
         return onnx_path
@@ -64,23 +69,24 @@ class ModelSaver:
     ):
         onnx_model = onnx.load(onnx_path)
 
-        inputs = []
-        for inp in onnx_model.graph.input:
-            name = inp.name
-            dims = [d.dim_value if d.dim_value > 0 else -1 for d in inp.type.tensor_type.shape.dim]
-            dtype = inp.type.tensor_type.elem_type
-            data_type = "TYPE_FP32" if dtype == TensorProto.FLOAT else "TYPE_INT64"
-            input_dims = dims[1:] if len(dims) > 1 else dims
-            inputs.append((name, data_type, input_dims))
+        dtypes = {
+            TensorProto.FLOAT: "TYPE_FP32", TensorProto.DOUBLE: "TYPE_FP64",
+            TensorProto.FLOAT16: "TYPE_FP16", TensorProto.BOOL: "TYPE_BOOL",
+            TensorProto.UINT8: "TYPE_UINT8", TensorProto.INT8: "TYPE_INT8",
+            TensorProto.UINT16: "TYPE_UINT16", TensorProto.INT16: "TYPE_INT16",
+            TensorProto.UINT32: "TYPE_UINT32", TensorProto.INT32: "TYPE_INT32",
+            TensorProto.UINT64: "TYPE_UINT64", TensorProto.INT64: "TYPE_INT64",
+        }
 
-        outputs = []
-        for out in onnx_model.graph.output:
-            name = out.name
-            dims = [d.dim_value if d.dim_value > 0 else -1 for d in out.type.tensor_type.shape.dim]
-            dtype = out.type.tensor_type.elem_type
-            data_type = "TYPE_FP32" if dtype == TensorProto.FLOAT else "TYPE_INT64"
-            output_dims = dims[1:] if len(dims) > 1 else dims
-            outputs.append((name, data_type, output_dims))
+        def tensor_spec(value):
+            tensor = value.type.tensor_type
+            dims = [d.dim_value if d.dim_value > 0 else -1 for d in tensor.shape.dim]
+            if tensor.elem_type not in dtypes:
+                raise ValueError(f"Unsupported Triton tensor type for {value.name}: {tensor.elem_type}")
+            return value.name, dtypes[tensor.elem_type], dims[1:] if max_batch_size else dims
+
+        inputs = [tensor_spec(value) for value in onnx_model.graph.input]
+        outputs = [tensor_spec(value) for value in onnx_model.graph.output]
 
         lines = [
             f'name: "{model_name}"',
