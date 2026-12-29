@@ -71,11 +71,11 @@ class _Samples(Dataset):
         return spec, {name: values[i] for name, values in self.labels.items()}
 
 
-def _encode(values, task, train, name):
+def _encode(values, task, train, name, class_names=None):
     if task.kind == "multilabel":
         if values.shape != (len(values), task.num_classes) or not np.isin(values, [0, 1]).all():
             raise ValueError(f"Head '{name}' needs a binary matrix [N, {task.num_classes}].")
-        return torch.as_tensor(values, dtype=torch.float32), None
+        return torch.as_tensor(values, dtype=torch.float32), class_names
     if values.ndim == 2 and values.shape[1] == task.num_classes:
         if not (np.isin(values, [0, 1]).all() and (values.sum(axis=1) == 1).all()):
             raise ValueError(f"Head '{name}' needs one-hot rows, not multilabel rows.")
@@ -84,13 +84,15 @@ def _encode(values, task, train, name):
         values = values[:, 0]
     if values.ndim != 1:
         raise ValueError(f"Head '{name}' needs class IDs or [N, {task.num_classes}] one-hot labels.")
-    names = None
+    names = class_names
     if values.dtype.kind in "SU" or (values.dtype.kind == "O" and all(isinstance(v, str) for v in values)):
         values = values.astype(str)
-        names = tuple(np.unique(values[train]).tolist())
+        if names is None:
+            names = tuple(np.unique(values[train]).tolist())
         if len(names) != task.num_classes or not np.isin(values, names).all():
-            raise ValueError(f"Head '{name}' must have exactly {task.num_classes} known names in train.")
-        values = np.searchsorted(names, values)
+            raise ValueError(f"Head '{name}' must use {task.num_classes} known class names.")
+        lookup = {value: i for i, value in enumerate(names)}
+        values = np.array([lookup[value] for value in values], dtype=np.int64)
     if (values.dtype.kind not in "biuf" or not np.isfinite(values).all()
             or (values < 0).any() or (values >= task.num_classes).any()
             or (values != np.floor(values)).any()):
@@ -115,7 +117,7 @@ def _train_stats(features, train, width):
 
 
 class DataPipeline(L.LightningDataModule):
-    """Set the output schema, then load one archive. All batches are (x, labels_by_head)."""
+    """Set the output schema, then load one archive or predefined splits."""
 
     def __init__(self, *, seed=42):
         super().__init__()
@@ -153,14 +155,52 @@ class DataPipeline(L.LightningDataModule):
         """Load [N, mel, time] (or [N, 1, mel, time]) from a spectrogram archive."""
         self._check_unloaded(require_tasks=True)
         with np.load(path, allow_pickle=False) as archive:
-            features = archive[features_key]
+            features = self._read_features(archive, features_key)
             labels = self._read_labels(archive, labels_key, "y")
-        if features.ndim == 4 and features.shape[1] == 1:
-            features = features[:, 0]
-        if features.ndim != 3 or min(features.shape) == 0 or features.dtype.kind not in "iuf":
-            raise ValueError("Spectrograms must be numeric with shape [N, mel, time] or [N, 1, mel, time].")
         return self._load(features, labels, layout, data_shape or tuple(features.shape[1:]),
                           batch_size, num_workers, test_size, val_size, augment_train, normalization)
+
+    def load_npz_splits(
+        self, train_path, val_path, test_path, *, features_key="data", labels_key=None,
+        names_key="names", layout="conv", data_shape=None, batch_size=32, num_workers=0,
+        augment_train=True, normalization=None,
+    ):
+        """Load three spectrogram archives as-is; names_key=None skips class name metadata."""
+        self._check_unloaded(require_tasks=True)
+        if isinstance(names_key, str) and len(self._tasks) == 1:
+            names_key = {next(iter(self._tasks)): names_key}
+        if names_key is not None and (not isinstance(names_key, dict) or set(names_key) != set(self._tasks)):
+            raise ValueError(f"names_key must map every head to an NPZ key: {tuple(self._tasks)} (or be None).")
+
+        datasets = []
+        class_names = {}
+        train_shape = None
+        for split, path in zip(("train", "val", "test"), (train_path, val_path, test_path)):
+            with np.load(path, allow_pickle=False) as archive:
+                features = self._read_features(archive, features_key)
+                labels = self._read_labels(archive, labels_key, "labels")
+                names = self._read_names(archive, names_key, split)
+            if split == "train":
+                train_shape = features.shape[1:]
+            elif features.shape[1:] != train_shape:
+                raise ValueError(f"{split} spectrogram shape must match train: {train_shape}.")
+            self._check_lengths(features, labels)
+            indices = np.arange(len(features))
+            encoded = {}
+            for name, spec in self._tasks.items():
+                if split == "train":
+                    encoded[name], class_names[name] = _encode(labels[name], spec, indices, name, names.get(name))
+                else:
+                    if names_key is not None and names[name] != class_names[name]:
+                        raise ValueError(f"{split} class names and order for head '{name}' must match train.")
+                    encoded[name], actual = _encode(labels[name], spec, indices, name, class_names[name])
+                    if actual != class_names[name]:
+                        raise ValueError(f"{split} cannot introduce class names not established by train for head '{name}'.")
+            datasets.append((features, encoded, indices))
+        shape = train_shape if data_shape is None else data_shape
+        self._check_options(datasets[0][0], layout, shape, batch_size, num_workers)
+        return self._set_datasets(datasets, class_names, layout, shape, batch_size, num_workers,
+                                  augment_train, normalization)
 
     def load_audio(
         self, path, *, paths_key="paths", labels_key=None, audio_dir=None, sample_rate=44100,
@@ -185,6 +225,29 @@ class DataPipeline(L.LightningDataModule):
         if require_tasks and not self._tasks:
             raise RuntimeError("Call data.set_classes(...) before loading data.")
 
+    @staticmethod
+    def _read_features(archive, key):
+        features = archive[key]
+        if features.ndim == 4 and features.shape[1] == 1:
+            features = features[:, 0]
+        if features.ndim != 3 or min(features.shape) == 0 or features.dtype.kind not in "iuf":
+            raise ValueError("Spectrograms must be numeric with shape [N, mel, time] or [N, 1, mel, time].")
+        return features
+
+    def _read_names(self, archive, keys, split):
+        names = {}
+        for head, key in (keys or {}).items():
+            if key not in archive:
+                raise ValueError(f"{split} archive is missing class names key '{key}'.")
+            values = archive[key]
+            count = self._tasks[head].num_classes
+            if values.shape != (count,) or values.dtype.kind not in "SU":
+                raise ValueError(f"{split} head '{head}' needs {count} class names in a string array.")
+            names[head] = tuple(values.astype(str).tolist())
+            if "" in names[head] or len(set(names[head])) != count:
+                raise ValueError(f"{split} head '{head}' needs nonempty, unique class names.")
+        return names
+
     def _read_labels(self, archive, labels_key, default_key):
         if labels_key is None:
             labels_key = default_key if len(self._tasks) == 1 else dict(zip(self._tasks, self._tasks))
@@ -194,18 +257,26 @@ class DataPipeline(L.LightningDataModule):
             raise ValueError(f"labels_key must map every head to an NPZ key: {tuple(self._tasks)}.")
         return {name: archive[labels_key[name]] for name in self._tasks}
 
-    def _load(self, features, labels, layout, shape, batch_size, num_workers,
-              test_size, val_size, augment_train, normalization):
+    @staticmethod
+    def _check_options(features, layout, shape, batch_size, num_workers):
         if layout not in ("conv", "sequence", "mel"):
             raise ValueError("layout must be 'conv', 'sequence', or 'mel'.")
         if len(shape) != 2 or min(shape) <= 0 or (isinstance(features, np.ndarray) and shape[0] != features.shape[1]):
             raise ValueError("data_shape must be (n_mels, time), matching the archive's mel dimension.")
         if batch_size < 1 or num_workers < 0:
             raise ValueError("batch_size must be positive and num_workers nonnegative.")
+
+    @staticmethod
+    def _check_lengths(features, labels):
         n = len(features)
         if n == 0 or any(v.ndim == 0 or len(v) != n for v in labels.values()):
             raise ValueError("Features and labels must have the same nonzero number of examples.")
-        indices = np.arange(n)
+
+    def _load(self, features, labels, layout, shape, batch_size, num_workers,
+              test_size, val_size, augment_train, normalization):
+        self._check_options(features, layout, shape, batch_size, num_workers)
+        self._check_lengths(features, labels)
+        indices = np.arange(len(features))
         strata = None
         if len(self._tasks) == 1:
             name, task = next(iter(self._tasks.items()))
@@ -219,8 +290,15 @@ class DataPipeline(L.LightningDataModule):
         encoded, class_names = {}, {}
         for name, spec in self._tasks.items():
             encoded[name], class_names[name] = _encode(labels[name], spec, train, name)
+        datasets = [(features, encoded, indices) for indices in (train, val, test)]
+        return self._set_datasets(datasets, class_names, layout, shape, batch_size, num_workers,
+                                  augment_train, normalization)
+
+    def _set_datasets(self, datasets, class_names, layout, shape, batch_size, num_workers,
+                      augment_train, normalization):
         if normalization is None:
-            normalization = _train_stats(features, train, shape[1])
+            train_features, _, train = datasets[0]
+            normalization = _train_stats(train_features, train, shape[1])
         mean, std = normalization
         if not np.isfinite([mean, std]).all() or std <= 0:
             raise ValueError("normalization must be a finite (mean, std) with std > 0.")
@@ -228,14 +306,14 @@ class DataPipeline(L.LightningDataModule):
         self.class_names = class_names
         self.batch_size, self.num_workers = batch_size, num_workers
         self.train_dataset, self.val_dataset, self.test_dataset = (
-            _Samples(features, encoded, indices, shape, layout, self.normalization, augment)
-            for indices, augment in ((train, augment_train), (val, False), (test, False))
+            _Samples(features, labels, indices, shape, layout, self.normalization, augment)
+            for (features, labels, indices), augment in zip(datasets, (augment_train, False, False))
         )
         return self
 
     def _loader(self, dataset, shuffle=False):
         if dataset is None:
-            raise RuntimeError("Call data.load_npz(...) or data.load_audio(...) first.")
+            raise RuntimeError("Call data.load_npz(...), data.load_npz_splits(...), or data.load_audio(...) first.")
         return DataLoader(dataset, batch_size=self.batch_size, shuffle=shuffle, num_workers=self.num_workers,
                           persistent_workers=self.num_workers > 0, pin_memory=torch.cuda.is_available())
 

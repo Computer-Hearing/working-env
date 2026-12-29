@@ -23,7 +23,8 @@ class AudioEnvironment:
     def help(self, topic=None):
         """Show a quickstart or signatures and examples for data, training, export, or run."""
         topics = {
-            "data": ("env.data", (self.data.set_classes, self.data.load_npz, self.data.load_audio),
+            "data": ("env.data", (self.data.set_classes, self.data.load_npz, self.data.load_npz_splits,
+                                  self.data.load_audio),
                      "set_classes(3) or set_classes(category=5, target=7).\n"
                      "For multi-hot labels use Task(n, 'multilabel'). For named heads, pass\n"
                      "labels_key={'category': 'array2', 'target': 'array3'} when keys differ.\n"

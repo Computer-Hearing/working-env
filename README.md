@@ -59,6 +59,28 @@ env.data.load_npz(
 - `layout="conv"` yields `[B, 1, mel, time]`; `"sequence"` yields `[B, time, mel]`; `"mel"` yields `[B, mel, time]`.
 - Mean and standard deviation are computed only from training examples unless you supply `normalization=(mean, std)`. `val_size` is a fraction of the examples left after the test split.
 
+### Load predefined train, validation, and test splits
+
+```python
+from pathlib import Path
+
+root = Path("../transport_logmel_npz")  # From the repository directory.
+env = AudioEnvironment("transport", seed=42)
+data = env.data.set_classes(16).load_npz_splits(
+    root / "train.npz", root / "val.npz", root / "test.npz", layout="conv",
+)
+print(data.class_names["logits"])
+```
+
+Each archive uses `data` for spectrograms, `labels` for labels, and `names` for
+an ordered string array of class names. All three archives must agree on the
+spectrogram shape and class order. The loader does not re-split the data and
+computes normalization from train only unless you supply `(mean, std)`. Use
+`set_classes(15)` with `transport_logmel_npz_no_nothing`. For other archives,
+override `features_key`, `labels_key`, or `names_key`; use `names_key=None` if
+there is no class-name array. For multiple heads, `labels_key` and `names_key`
+can map head names to archive keys.
+
 Existing `Runner` and `src.projects.*` imports are still available for older notebooks.
 
 ```bash

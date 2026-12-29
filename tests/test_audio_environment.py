@@ -63,6 +63,45 @@ class AudioEnvironmentTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             data.set_classes(4)
 
+    def test_npz_splits_preserve_membership_order_and_class_names(self):
+        paths = [self.root / f"{split}.npz" for split in ("train", "val", "test")]
+        names = ["truck", "car", "tram"]  # Column order need not be alphabetical.
+        features = [self.x[:9], self.x[9:13] + 30, self.x[13:19] - 50]
+        targets = [self.y[:9], self.y[9:13], self.y[13:19]]
+        for path, x, y in zip(paths, features, targets):
+            np.savez(path, data=x, labels=np.eye(3)[y], names=names)
+        data = self.env.data.set_classes(3).load_npz_splits(*paths, batch_size=16, layout="mel")
+        self.assertIn("load_npz_splits", self._data_help())
+        self.assertEqual(data.class_names["logits"], tuple(names))
+        self.assertEqual([len(d) for d in (data.train_dataset, data.val_dataset, data.test_dataset)], [9, 4, 6])
+        self.assertTrue(data.train_dataset.augment)
+        mean, std = data.normalization
+        np.testing.assert_allclose((mean, std), (features[0].mean(), features[0].std()), rtol=1e-6)
+        for loader, original, ids in zip((data.val_dataloader(), data.test_dataloader()), features[1:], targets[1:]):
+            x, y = next(iter(loader))
+            np.testing.assert_allclose(x.numpy(), (original - mean) / std, rtol=1e-6)
+            np.testing.assert_array_equal(y["logits"].numpy(), ids)
+
+    def _data_help(self):
+        with redirect_stdout(StringIO()) as out:
+            self.env.help("data")
+        return out.getvalue()
+
+    def test_npz_splits_reject_mismatched_names_and_shapes(self):
+        paths = [self.root / f"{split}.npz" for split in ("train", "val", "test")]
+        args = dict(data=self.x[:6], labels=self.y[:6], names=["truck", "car", "tram"])
+        for path in paths:
+            np.savez(path, **args)
+        data = self.env.data.set_classes(3)
+        np.savez(paths[1], **{**args, "names": ["car", "truck", "tram"]})
+        with self.assertRaisesRegex(ValueError, "val class names and order"):
+            data.load_npz_splits(*paths)
+        np.savez(paths[1], **args)
+        np.savez(paths[2], **{**args, "data": self.x[:6, :, :8]})
+        with self.assertRaisesRegex(ValueError, "test spectrogram shape"):
+            data.load_npz_splits(*paths)
+        self.assertIsNone(data.train_dataset)
+
     def test_wrong_output_explains_head_and_shape(self):
         self.env.data.set_classes(3).load_npz(self.path)
         with self.assertRaisesRegex(ValueError, "'logits'.*shape"):
