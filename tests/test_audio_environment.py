@@ -102,6 +102,30 @@ class AudioEnvironmentTests(unittest.TestCase):
             data.load_npz_splits(*paths)
         self.assertIsNone(data.train_dataset)
 
+    def test_npz_train_transform_replaces_default_and_runs_before_layout(self):
+        paths = [self.root / f"{split}.npz" for split in ("train", "val", "test")]
+        for path in paths:
+            np.savez(path, data=self.x, labels=self.y, names=["truck", "car", "tram"])
+
+        def transform(spec):
+            self.assertEqual(tuple(spec.shape), (4, 12))
+            return spec.add_(10)
+
+        for split_files in (False, True):
+            with self.subTest(split_files=split_files):
+                env = AudioEnvironment("transform", root_dir=self.root)
+                data = env.data.set_classes(3)
+                kwargs = dict(train_transform=transform, layout="sequence", normalization=(2.0, 0.5))
+                if split_files:
+                    data.load_npz_splits(*paths, **kwargs)
+                else:
+                    data.load_npz(self.path, **kwargs)
+                for dataset, offset in ((data.train_dataset, 10), (data.val_dataset, 0), (data.test_dataset, 0)):
+                    expected = ((self.x[dataset.indices[0]] - 2) / 0.5 + offset).T
+                    for _ in range(2):
+                        x, _ = dataset[0]
+                        np.testing.assert_array_equal(x.numpy(), expected)
+
     def test_wrong_output_explains_head_and_shape(self):
         self.env.data.set_classes(3).load_npz(self.path)
         with self.assertRaisesRegex(ValueError, "'logits'.*shape"):

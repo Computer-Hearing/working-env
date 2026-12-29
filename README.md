@@ -81,6 +81,26 @@ override `features_key`, `labels_key`, or `names_key`; use `names_key=None` if
 there is no class-name array. For multiple heads, `labels_key` and `names_key`
 can map head names to archive keys.
 
+### Choose spectrogram augmentation
+
+```python
+from torchaudio.transforms import TimeMasking
+
+# Use a fresh environment when changing the dataset or augmentation.
+env = AudioEnvironment("transport_time_mask", seed=42)
+data = env.data.set_classes(16).load_npz_splits(
+    root / "train.npz", root / "val.npz", root / "test.npz",
+    train_transform=TimeMasking(time_mask_param=20),
+)
+```
+
+Both `load_npz_splits()` and `load_npz()` accept `train_transform`. It takes
+and returns a normalized `[mel, time]` tensor of the same shape, before any
+layout conversion. A custom transform replaces the default augmentation;
+`augment_train` controls the default only when `train_transform` is unset.
+Set `augment_train=False` and leave `train_transform` unset to disable all
+spectrogram augmentation. Validation and test are never augmented.
+
 Existing `Runner` and `src.projects.*` imports are still available for older notebooks.
 
 ```bash

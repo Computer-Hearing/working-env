@@ -40,9 +40,10 @@ class _RawMel:
 
 
 class _Samples(Dataset):
-    def __init__(self, features, labels, indices, shape, layout, normalization, augment):
+    def __init__(self, features, labels, indices, shape, layout, normalization, augment, transform=None):
         self.features, self.labels, self.indices = features, labels, indices
         self.shape, self.layout, self.normalization, self.augment = shape, layout, normalization, augment
+        self.transform = transform
 
     def __len__(self):
         return len(self.indices)
@@ -56,7 +57,7 @@ class _Samples(Dataset):
             spec = torch.as_tensor(self.features[i, :, :width], dtype=torch.float32)
         mean, std = self.normalization
         spec = (spec - mean) / std
-        if self.augment and not isinstance(self.features, _RawMel):
+        if self.transform is None and self.augment and not isinstance(self.features, _RawMel):
             for axis, size in enumerate(spec.shape):
                 for _ in range(2):
                     mask = int(torch.randint(0, min(20, size - 1) + 1, ()))
@@ -64,6 +65,11 @@ class _Samples(Dataset):
                     spec.narrow(axis, start, mask).zero_()
             spec *= torch.empty(()).uniform_(0.8, 1.2)
         spec = F.pad(spec, (0, width - spec.shape[-1]))
+        if self.transform is not None:
+            transformed = self.transform(spec)
+            if not isinstance(transformed, torch.Tensor) or transformed.shape != spec.shape:
+                raise ValueError("train_transform must return a tensor with the same (mel, time) shape.")
+            spec = transformed
         if self.layout == "sequence":
             spec = spec.T.contiguous()
         elif self.layout == "conv":
@@ -150,22 +156,23 @@ class DataPipeline(L.LightningDataModule):
     def load_npz(
         self, path, *, features_key="X", labels_key=None, layout="conv", data_shape=None,
         batch_size=32, num_workers=0, test_size=0.15, val_size=0.15,
-        augment_train=True, normalization=None,
+        augment_train=True, normalization=None, train_transform=None,
     ):
-        """Load [N, mel, time] (or [N, 1, mel, time]) from a spectrogram archive."""
+        """Load spectrograms; train_transform replaces built-in train augmentation."""
         self._check_unloaded(require_tasks=True)
         with np.load(path, allow_pickle=False) as archive:
             features = self._read_features(archive, features_key)
             labels = self._read_labels(archive, labels_key, "y")
         return self._load(features, labels, layout, data_shape or tuple(features.shape[1:]),
-                          batch_size, num_workers, test_size, val_size, augment_train, normalization)
+                          batch_size, num_workers, test_size, val_size, augment_train, normalization,
+                          train_transform)
 
     def load_npz_splits(
         self, train_path, val_path, test_path, *, features_key="data", labels_key=None,
         names_key="names", layout="conv", data_shape=None, batch_size=32, num_workers=0,
-        augment_train=True, normalization=None,
+        augment_train=True, normalization=None, train_transform=None,
     ):
-        """Load three spectrogram archives as-is; names_key=None skips class name metadata."""
+        """Load predefined splits; train_transform replaces built-in train augmentation."""
         self._check_unloaded(require_tasks=True)
         if isinstance(names_key, str) and len(self._tasks) == 1:
             names_key = {next(iter(self._tasks)): names_key}
@@ -200,7 +207,7 @@ class DataPipeline(L.LightningDataModule):
         shape = train_shape if data_shape is None else data_shape
         self._check_options(datasets[0][0], layout, shape, batch_size, num_workers)
         return self._set_datasets(datasets, class_names, layout, shape, batch_size, num_workers,
-                                  augment_train, normalization)
+                                  augment_train, normalization, train_transform)
 
     def load_audio(
         self, path, *, paths_key="paths", labels_key=None, audio_dir=None, sample_rate=44100,
@@ -273,7 +280,7 @@ class DataPipeline(L.LightningDataModule):
             raise ValueError("Features and labels must have the same nonzero number of examples.")
 
     def _load(self, features, labels, layout, shape, batch_size, num_workers,
-              test_size, val_size, augment_train, normalization):
+              test_size, val_size, augment_train, normalization, train_transform=None):
         self._check_options(features, layout, shape, batch_size, num_workers)
         self._check_lengths(features, labels)
         indices = np.arange(len(features))
@@ -292,10 +299,12 @@ class DataPipeline(L.LightningDataModule):
             encoded[name], class_names[name] = _encode(labels[name], spec, train, name)
         datasets = [(features, encoded, indices) for indices in (train, val, test)]
         return self._set_datasets(datasets, class_names, layout, shape, batch_size, num_workers,
-                                  augment_train, normalization)
+                                  augment_train, normalization, train_transform)
 
     def _set_datasets(self, datasets, class_names, layout, shape, batch_size, num_workers,
-                      augment_train, normalization):
+                      augment_train, normalization, train_transform=None):
+        if train_transform is not None and not callable(train_transform):
+            raise TypeError("train_transform must be callable or None.")
         if normalization is None:
             train_features, _, train = datasets[0]
             normalization = _train_stats(train_features, train, shape[1])
@@ -306,8 +315,9 @@ class DataPipeline(L.LightningDataModule):
         self.class_names = class_names
         self.batch_size, self.num_workers = batch_size, num_workers
         self.train_dataset, self.val_dataset, self.test_dataset = (
-            _Samples(features, labels, indices, shape, layout, self.normalization, augment)
-            for (features, labels, indices), augment in zip(datasets, (augment_train, False, False))
+            _Samples(features, labels, indices, shape, layout, self.normalization,
+                     augment_train if i == 0 else False, train_transform if i == 0 else None)
+            for i, (features, labels, indices) in enumerate(datasets)
         )
         return self
 
