@@ -34,7 +34,7 @@ class AudioEnvironment:
                          "For several heads, return a tuple in set_classes order or a dict by name."),
             "export": ("env.export", (self.export.save,),
                        "For trained models prefer run.export_best(...) to use the best checkpoint."),
-            "run": ("run", (Run.test_best, Run.predict_best, Run.export_best),
+            "run": ("run", (Run.plot_history, Run.test_best, Run.predict_best, Run.export_best),
                     "run.best_checkpoint is the checkpoint path; run.log_dir contains CSV logs by default."),
         }
         if topic is None:

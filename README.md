@@ -21,6 +21,7 @@ env.data.set_classes(3).load_npz("mel_dataset.npz", layout="sequence")
 
 model = MyAudioRNN(num_classes=env.data.num_classes)  # Your torch.nn.Module.
 run = env.training.fit(model, max_epochs=30)
+run.plot_history()  # Train/validation loss, accuracy, and F1 from CSV logs.
 print(run.test_best())
 print(run.export_best("artefacts", name="rs_rnn_1"))
 ```

@@ -158,6 +158,7 @@ class AudioEnvironmentTests(unittest.TestCase):
         self.assertEqual(data.class_names["category"], ("a", "b"))
 
     def test_best_checkpoint_and_batched_onnx(self):
+        import matplotlib.pyplot as plt
         import onnxruntime as ort
 
         self.env.data.set_classes(3).load_npz(self.path, layout="sequence", batch_size=8)
@@ -165,6 +166,13 @@ class AudioEnvironmentTests(unittest.TestCase):
         run = self.fit(model)
         self.assertTrue(run.best_checkpoint.is_file())
         self.assertTrue((Path(run.log_dir) / "metrics.csv").is_file())
+        figure = run.plot_history(show=False)
+        self.addCleanup(plt.close, figure)
+        self.assertEqual([ax.get_title() for ax in figure.axes], ["Loss", "Accuracy", "F1"])
+        for ax in figure.axes:
+            self.assertEqual([line.get_label() for line in ax.lines], ["train", "val"])
+            for line in ax.lines:
+                np.testing.assert_array_equal(line.get_xdata(), [1])
         # Export must not use the current, potentially modified, weights.
         with torch.no_grad():
             model.head.bias.add_(100)

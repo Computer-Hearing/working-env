@@ -157,6 +157,34 @@ class Run:
         """Directory containing metrics.csv for the default CSV logger."""
         return self.trainer.log_dir
 
+    def plot_history(self, *, show=True):
+        """Plot train and validation loss, accuracy, and F1 from CSV logs; return the figure."""
+        path = Path(self.log_dir) / "metrics.csv" if self.log_dir else None
+        if path is None or not path.is_file():
+            raise FileNotFoundError("plot_history requires metrics.csv from the default CSV logger.")
+
+        import matplotlib.pyplot as plt
+        import pandas as pd
+
+        history = pd.read_csv(path)
+        fig, axes = plt.subplots(1, 3, figsize=(15, 4), sharex=True)
+        for ax, (metric, title) in zip(axes, (("loss", "Loss"), ("acc", "Accuracy"), ("f1", "F1"))):
+            for split in ("train", "val"):
+                column = f"{split}_{metric}"
+                if column not in history:
+                    continue
+                rows = history[["epoch", column]].dropna().sort_values("epoch")
+                if not rows.empty:
+                    ax.plot(rows["epoch"] + 1, rows[column], marker=".", label=split)
+            ax.set(title=title, xlabel="Epoch")
+            ax.grid(alpha=0.25)
+            if ax.lines:
+                ax.legend()
+        fig.tight_layout()
+        if show:
+            plt.show()
+        return fig
+
     def test_best(self):
         """Return a dict of metrics on the held-out test split."""
         return self.trainer.test(self._module, datamodule=self._data,
